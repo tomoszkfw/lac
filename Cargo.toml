@@ -4,8 +4,8 @@ version = "0.2.3"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.103"
-clap = { version = "4.6.1", features = ["derive"] }
-ignore = "0.4.28"
-env_logger = "0.11.11"
-log = "0.4.33"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ignore = "0.4.35"
+env_logger = "0.11.12"
+log = "0.4.35"

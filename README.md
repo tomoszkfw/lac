@@ -97,6 +97,7 @@ Additionally, directories whose names start with `_minted` are removed with recu
 - Recursive cleanup uses parallel directory traversal, so removal logs may appear in a different order between runs.
 - Logs are emitted through the standard Rust logging pipeline. By default, info-level messages and errors are shown; `--verbose` enables debug output.
 - Symbolic links are not followed during traversal.
+- The target directory itself is never removed, even if its name starts with `_minted`.
 - In dry-run mode, paths are printed as `Would remove file: ...` or `Would remove directory: ...` and no deletion happens.
 - Traversal and deletion errors are reported to stderr, and processing continues where possible.
 - In dry-run mode, the summary reports planned deletions: `Scanned X entries and would remove Y entries.`
@@ -123,7 +124,8 @@ cargo check
 ### What test covers
 
 - Unit tests cover auxiliary-file suffix and extension matching, \_minted\* directory-name recognition, dry-run summary behavior, and traversal error handling.
-- End-to-end filesystem traversal and deletion workflows are not yet covered by integration tests.
+- Filesystem-backed unit tests cover preservation of a \_minted\* target directory in both traversal modes, removal of matching child directories, auxiliary-file deletion, source-file preservation, and dry-run handling (counters and on-disk state).
+- Binary-level integration tests (`tests/cli.rs`) run the compiled `lac` against temporary directories and cover cleanup inside a \_minted\* target, dry-run output, and rejection of a file passed as the target.
 
 ## License
 

@@ -77,6 +77,16 @@ fn process_entry(
     };
 
     counters.scanned.fetch_add(1, Relaxed);
+
+    // Never remove the directory explicitly selected by the user.
+    if entry.depth() == 0
+        && entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_dir())
+    {
+        return WalkState::Continue;
+    }
+
     let Some(kind) = matcher::classify(entry.path(), entry.file_type()) else {
         return WalkState::Continue;
     };
@@ -117,9 +127,30 @@ mod tests {
     use ignore::{WalkBuilder, WalkState};
     use std::fs;
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock should be after UNIX epoch")
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).expect("test directory should be created");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn summary_reports_planned_deletions_in_dry_run() {
@@ -139,19 +170,10 @@ mod tests {
 
     #[test]
     fn dry_run_counts_matching_files_without_removing_them() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after UNIX epoch")
-            .as_nanos();
-        let target_dir = std::env::temp_dir().join(format!(
-            "lac-dry-run-summary-test-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&target_dir).expect("test directory should be created");
-
-        let aux_path = target_dir.join("paper.aux");
+        let target_dir = TestDir::new("lac-dry-run-summary-test");
+        let aux_path = target_dir.0.join("paper.aux");
         fs::write(&aux_path, "auxiliary data").expect("test file should be created");
-        let entry = WalkBuilder::new(&target_dir)
+        let entry = WalkBuilder::new(&target_dir.0)
             .build()
             .filter_map(Result::ok)
             .find(|entry| entry.path() == aux_path.as_path())
@@ -165,8 +187,107 @@ mod tests {
         assert_eq!(counters.would_remove.load(Relaxed), 1);
         assert_eq!(counters.removed.load(Relaxed), 0);
         assert!(aux_path.is_file(), "dry-run must preserve the file");
+    }
 
-        fs::remove_dir_all(&target_dir).expect("test directory should be cleaned up");
+    /// Creates `_minted-paper/`, `paper.aux` and `paper.tex` inside `dir`.
+    fn create_minted_fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let minted_dir = dir.join("_minted-paper");
+        let aux_path = dir.join("paper.aux");
+        let tex_path = dir.join("paper.tex");
+
+        fs::create_dir(&minted_dir).expect("minted directory should be created");
+        fs::write(&aux_path, "auxiliary data").expect("auxiliary file should be created");
+        fs::write(&tex_path, "LaTeX source").expect("source file should be created");
+
+        (minted_dir, aux_path, tex_path)
+    }
+
+    fn assert_minted_target_is_preserved(recursive: bool) {
+        let target_dir = TestDir::new("_minted-target-lac-test");
+        let (minted_dir, aux_path, tex_path) = create_minted_fixture(&target_dir.0);
+
+        run(&target_dir.0, recursive, false, true).expect("cleanup should succeed");
+
+        assert!(
+            target_dir.0.is_dir(),
+            "target directory must not be removed"
+        );
+        assert!(!aux_path.exists(), "auxiliary files should be removed");
+        assert!(tex_path.is_file(), "LaTeX source files must be preserved");
+        assert!(
+            !minted_dir.exists(),
+            "matching child directories should still be removed"
+        );
+    }
+
+    #[test]
+    fn run_preserves_minted_target_in_non_recursive_mode() {
+        assert_minted_target_is_preserved(false);
+    }
+
+    #[test]
+    fn run_preserves_minted_target_in_recursive_mode() {
+        assert_minted_target_is_preserved(true);
+    }
+
+    #[test]
+    fn dry_run_does_not_schedule_minted_target_for_removal() {
+        let target_dir = TestDir::new("_minted-target-lac-dry-run-test");
+        let entry = WalkBuilder::new(&target_dir.0)
+            .build()
+            .next()
+            .expect("walker should return target directory")
+            .expect("target directory should be readable");
+
+        assert_eq!(entry.depth(), 0);
+
+        let counters = CleanupCounters::default();
+        let state = process_entry(Ok(entry), true, &counters);
+
+        assert!(matches!(state, WalkState::Continue));
+        assert_eq!(counters.scanned.load(Relaxed), 1);
+        assert_eq!(counters.would_remove.load(Relaxed), 0);
+        assert_eq!(counters.removed.load(Relaxed), 0);
+        assert!(target_dir.0.is_dir());
+    }
+
+    #[test]
+    fn dry_run_counts_matching_children_but_not_minted_target() {
+        let target_dir = TestDir::new("_minted-target-lac-dry-run-count-test");
+        let (minted_dir, aux_path, tex_path) = create_minted_fixture(&target_dir.0);
+
+        let counters = CleanupCounters::default();
+        for entry in WalkBuilder::new(&target_dir.0)
+            .standard_filters(false)
+            .build()
+        {
+            process_entry(entry, true, &counters);
+        }
+
+        // Scanned: the target, `_minted-paper`, `paper.aux` and `paper.tex`.
+        assert_eq!(counters.scanned.load(Relaxed), 4);
+        // Planned: `_minted-paper` and `paper.aux`, but not the target itself.
+        assert_eq!(counters.would_remove.load(Relaxed), 2);
+        assert_eq!(counters.removed.load(Relaxed), 0);
+        assert_eq!(counters.failures.load(Relaxed), 0);
+        assert!(minted_dir.is_dir(), "dry-run must preserve directories");
+        assert!(aux_path.is_file(), "dry-run must preserve files");
+        assert!(tex_path.is_file(), "dry-run must preserve files");
+    }
+
+    #[test]
+    fn run_in_dry_run_mode_leaves_everything_on_disk() {
+        for recursive in [false, true] {
+            let target_dir = TestDir::new("_minted-target-lac-dry-run-test");
+            let (minted_dir, aux_path, tex_path) = create_minted_fixture(&target_dir.0);
+
+            run(&target_dir.0, recursive, true, true).expect("dry-run should succeed");
+
+            assert!(target_dir.0.is_dir(), "recursive={recursive}");
+            assert!(minted_dir.is_dir(), "recursive={recursive}");
+            assert!(aux_path.is_file(), "recursive={recursive}");
+            assert!(tex_path.is_file(), "recursive={recursive}");
+        }
     }
 
     #[test]
